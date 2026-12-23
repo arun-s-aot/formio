@@ -1,6 +1,7 @@
 /* eslint-env mocha */
 'use strict';
 
+const http = require('http');
 const request = require('./formio-supertest');
 const assert = require('assert');
 
@@ -66,6 +67,39 @@ module.exports = function (app, template, hook) {
     };
 
     const loadForm = (id) => app.formio.resources.form.model.findById(id).lean().exec();
+
+    // The role ids offered by the Role Assignment action settings.
+    const roleSettingsIds = (settingsForm) =>
+      settingsForm.components
+        .flatMap(
+          (component) =>
+            component.components || [
+              component,
+            ],
+        )
+        .flatMap(
+          (component) =>
+            component.components || [
+              component,
+            ],
+        )
+        .find((component) => component.key === 'role')
+        .data.json.map((role) => role._id.toString());
+
+    // supertest drops a #fragment from the URL, so send the request line as it is.
+    const rawGet = (path, headers) =>
+      new Promise((resolve, reject) => {
+        const server = http.createServer(app).listen(0, '127.0.0.1', () => {
+          const req = http.get(
+            { host: '127.0.0.1', port: server.address().port, path, headers },
+            (res) => {
+              res.resume();
+              res.on('end', () => server.close(() => resolve(res.statusCode)));
+            },
+          );
+          req.on('error', (err) => server.close(() => reject(err)));
+        });
+      });
 
     before(async function () {
       previousMultiTenancy = process.env.MULTI_TENANCY_ENABLED;
@@ -152,6 +186,23 @@ module.exports = function (app, template, hook) {
         submissionAccess: [],
       });
 
+      // A form without a tenant that the authenticated role may edit, so a tenant-less token can
+      // reach its action settings.
+      forms.noTenantEditable = await createForm({
+        title: 'MT No Tenant Editable Form',
+        name: 'mtNoTenantEditableForm',
+        path: 'mtnotenanteditableform',
+        access: [
+          {
+            type: 'update_all',
+            roles: [
+              template.roles.authenticated._id.toString(),
+            ],
+          },
+        ],
+        submissionAccess: [],
+      });
+
       tokens.a = tenantToken(
         '6f0000000000000000000a01',
         [
@@ -212,6 +263,22 @@ module.exports = function (app, template, hook) {
 
       it('A token without a tenant gets 401', function () {
         return request(app).get(url('/form')).set('x-jwt-token', tokens.noTenant).expect(401);
+      });
+
+      it('A tenant user cannot read another tenant form through formIds', async function () {
+        const res = await request(app)
+          .get(url(`/form?formIds=${forms.a._id},${forms.b._id}`))
+          .set('x-jwt-token', tokens.a);
+        assert(
+          [
+            200,
+            206,
+          ].includes(res.status),
+          `Unexpected status ${res.status}`,
+        );
+        assert.deepEqual(ids(res.body), [
+          forms.a._id,
+        ]);
       });
 
       it('An admin still lists the forms of every tenant', async function () {
@@ -341,27 +408,113 @@ module.exports = function (app, template, hook) {
           .expect(401);
       });
 
+      [
+        'ACTIONS',
+        'Actions',
+      ].forEach((segment) => {
+        it(`An anonymous user cannot read role action settings through /${segment}/role`, function () {
+          return request(app)
+            .get(url(`/form/${template.resources.user._id}/${segment}/role`))
+            .expect(401);
+        });
+      });
+
+      [
+        '/ACTIONS/role',
+        '/actions?x=1',
+        '/actions/role?x=1',
+      ].forEach((suffix) => {
+        it(`A user who can only read a form gets 401 for ${suffix}`, function () {
+          return request(app)
+            .get(url(`/form/${forms.aPublic._id}${suffix}`))
+            .set('x-jwt-token', tokens.a)
+            .expect(401);
+        });
+      });
+
+      it('A user who can only read a form gets 401 for /actions#fragment', async function () {
+        const status = await rawGet(url(`/form/${forms.aPublic._id}/actions#fragment`), {
+          'x-jwt-token': tokens.a,
+        });
+        assert.equal(status, 401);
+      });
+
+      describe('the action permission rule', function () {
+        // Read access for everyone, no update access: a GET passes only if the rule does not apply.
+        const access = {
+          form: {
+            read_all: [
+              '000000000000000000000000',
+            ],
+          },
+          roles: [
+            '000000000000000000000000',
+          ],
+        };
+        const canGet = (path) =>
+          app.formio.access.hasAccess(
+            { method: 'GET', url: path, headers: {}, user: null },
+            access,
+            { type: 'form', id: 'abc' },
+          );
+
+        [
+          '/form/abc/action',
+          '/form/abc/action/def',
+          '/form/abc/Action',
+          '/form/abc/action?x=1',
+          '/form/abc/action#x',
+          '/form/abc/actions',
+          '/form/abc/actions/role',
+          '/form/abc/ACTIONS/role',
+          '/form/abc/Actions/role',
+          '/form/abc/actions?x=1',
+          '/form/abc/actions#x',
+        ].forEach((path) => {
+          it(`needs update access for ${path}`, function () {
+            assert.equal(canGet(path), false);
+          });
+        });
+
+        [
+          '/form/abc',
+          '/form/abc?action=1',
+          '/form/abc/actionItem',
+          '/form/abc/transactions',
+          '/form/abc/submission',
+        ].forEach((path) => {
+          it(`keeps read access for ${path}`, function () {
+            assert.equal(canGet(path), true);
+          });
+        });
+      });
+
+      it('The role action settings list only the anonymous role to a token without a tenant', async function () {
+        const res = await request(app)
+          .get(url(`/form/${forms.noTenantEditable._id}/actions/role`))
+          .set('x-jwt-token', tokens.noTenant)
+          .expect(200);
+        assert.deepEqual(roleSettingsIds(res.body.settingsForm), [
+          template.roles.anonymous._id.toString(),
+        ]);
+      });
+
+      it('The role action settings list every role to an admin', async function () {
+        const res = await request(app)
+          .get(url(`/form/${forms.a._id}/actions/role`))
+          .set('x-jwt-token', adminToken())
+          .expect(200);
+        const roleIds = roleSettingsIds(res.body.settingsForm);
+        assert(roleIds.includes(roles.a._id), 'Tenant A role is missing');
+        assert(roleIds.includes(roles.b._id), 'Tenant B role is missing');
+      });
+
       it('The role action settings only list the roles of the caller tenant', async function () {
         const res = await request(app)
           .get(url(`/form/${forms.a._id}/actions/role`))
           .set('x-jwt-token', tokens.a)
           .expect(200);
-        const roleSelect = res.body.settingsForm.components
-          .flatMap(
-            (component) =>
-              component.components || [
-                component,
-              ],
-          )
-          .flatMap(
-            (component) =>
-              component.components || [
-                component,
-              ],
-          )
-          .find((component) => component.key === 'role');
-        assert(roleSelect, 'Role select is missing');
-        const roleIds = roleSelect.data.json.map((role) => role._id.toString());
+        const roleIds = roleSettingsIds(res.body.settingsForm);
         assert(roleIds.includes(roles.a._id), 'Tenant A role is missing');
         assert(
           roleIds.includes(template.roles.anonymous._id.toString()),
