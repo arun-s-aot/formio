@@ -1,6 +1,5 @@
 'use strict';
 
-const nodeUrl = require('url');
 const util = require('../util/util');
 const async = require('async');
 const _ = require('lodash');
@@ -642,9 +641,9 @@ module.exports = function (router) {
       let search = methods[method];
       // If we are dealing with form actions then all permissions are based on the put permissions
       // of the form: /action, /action/:actionId, /actions and /actions/:name (whose settings list
-      // the roles). Express routes ignore case, the query and the hash, so match the parsed path
-      // the same way.
-      const pathname = nodeUrl.parse(req.url).pathname || '';
+      // the roles). Express routes ignore case, the query and the hash, so match the path the
+      // same way (split, not url.parse(), which is deprecated: DEP0169).
+      const pathname = String(req.url || '').split(/[?#]/)[0];
       if(entity?.type === 'form' && /\/actions?($|\/)/i.test(pathname)){
         search = methods.PUT;
       }
