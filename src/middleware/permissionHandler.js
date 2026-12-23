@@ -640,8 +640,9 @@ module.exports = function (router) {
       // defined by the entity to have access. If this roleId is found within the defined roles, grant access.
       let search = methods[method];
       // If we are dealing with form actions then all permissions are based on the put permissions
-      // of the form
-      if(entity?.type === 'form' && req.url.match(/\/action($|\/)/)){
+      // of the form: /action, /action/:actionId, /actions and /actions/:name (whose settings list
+      // the roles). Match the path only, so a query string cannot skip the check.
+      if(entity?.type === 'form' && req.url.split('?')[0].match(/\/actions?($|\/)/)){
         search = methods.PUT;
       }
       if (!search || typeof search === 'undefined') {

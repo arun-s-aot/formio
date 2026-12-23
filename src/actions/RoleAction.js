@@ -36,8 +36,25 @@ module.exports = function (router) {
     }
     static async settingsForm(req, res, next) {
       try {
+        let roleQuery = hook.alter('roleQuery', { deleted: { $eq: null } }, req);
+        const tenantKey = req.token?.tenantKey;
+        if (process.env.MULTI_TENANCY_ENABLED === 'true' && tenantKey) {
+          // Formsflow multi-tenancy (FWF-6955): only the caller's tenant roles and the shared
+          // anonymous role.
+          roleQuery = {
+            $and: [
+              roleQuery,
+              {
+                $or: [
+                  { tenantKey },
+                  { default: true },
+                ],
+              },
+            ],
+          };
+        }
         const roles = await router.formio.resources.role.model
-          .find(hook.alter('roleQuery', { deleted: { $eq: null } }, req))
+          .find(roleQuery)
           .sort({ title: 1 })
           .lean()
           .exec();
